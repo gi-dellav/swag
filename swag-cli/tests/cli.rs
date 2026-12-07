@@ -246,3 +246,120 @@ fn colorized_flag_adds_ansi_to_banner_and_templates() {
     assert!(parsed.is_array(), "{out}");
     assert!(!out.contains('\u{1b}'), "{out}");
 }
+
+#[test]
+fn json_and_colorized_are_global_flags() {
+    // Cross-command flags are declared once on the root command, so they must
+    // work before, after and around the subcommand.
+    for args in [
+        vec!["--json", "list"],
+        vec!["list", "--json"],
+        vec!["templates", "list", "--json"],
+        vec!["templates", "--json", "list"],
+    ] {
+        let (out, _, code) = swag(&args);
+        assert_eq!(code, 0, "{args:?}: {out}");
+        assert!(
+            serde_json::from_str::<serde_json::Value>(&out).is_ok(),
+            "{args:?}: {out}"
+        );
+    }
+}
+
+#[test]
+fn colorized_is_accepted_by_every_output_command() {
+    let (out, _, code) = swag(&["list", "--colorized"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("svelte-clean-template"), "{out}");
+}
+
+#[test]
+fn completions_print_a_script_for_each_shell() {
+    for shell in ["bash", "zsh", "fish"] {
+        let (out, err, code) = swag(&["completions", shell]);
+        assert_eq!(code, 0, "{shell}: {err}");
+        assert!(out.contains("swag"), "{shell}: {out}");
+    }
+    let (_, err, code) = swag(&["completions", "nope"]);
+    assert_ne!(code, 0, "{err}");
+}
+
+#[test]
+fn install_accepts_allow_scripts() {
+    // The flag exists on `install` only (it is meaningless elsewhere).
+    let (out, _, code) = swag(&["install", "--help"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("--allow-scripts"), "{out}");
+}
+
+#[test]
+fn vc_accepts_a_timeout_flag() {
+    let (out, _, code) = swag(&["vc", "--help"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("--timeout"), "{out}");
+
+    let (_, err, code) = swag(&["vc", ".", "--timeout", "not-a-number"]);
+    assert_ne!(code, 0, "{err}");
+}
+
+#[test]
+fn projects_add_rejects_an_unknown_directory_without_a_template() {
+    let home = std::env::temp_dir().join(format!(
+        "swag-cli-add-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    let missing = home.join("missing");
+    let (_, err, code) = swag_with_home(
+        &home,
+        &[
+            "projects",
+            "add",
+            "demo",
+            "--path",
+            missing.to_str().expect("utf8"),
+        ],
+    );
+    assert_ne!(code, 0);
+    assert!(err.contains("pass --template"), "{err}");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn projects_add_infers_the_template_from_provenance() {
+    let home = std::env::temp_dir().join(format!(
+        "swag-cli-infer-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_nanos()
+    ));
+    let project = home.join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(
+        project.join(".swag.json"),
+        r#"{"name":"app","template":"svelte-tauri-template","owner":"octo-cat"}"#,
+    )
+    .unwrap();
+
+    let (out, err, code) = swag_with_home(
+        &home,
+        &[
+            "projects",
+            "add",
+            "app",
+            "--path",
+            project.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+
+    let (out, _, code) = swag_with_home(&home, &["projects", "show", "app", "--json"]);
+    assert_eq!(code, 0, "{out}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("valid JSON");
+    assert_eq!(parsed["template"], "svelte-tauri-template");
+    assert_eq!(parsed["owner"], "octo-cat");
+    let _ = std::fs::remove_dir_all(&home);
+}

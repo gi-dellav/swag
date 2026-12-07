@@ -13,10 +13,19 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
 use crate::template::TemplateType;
+
+/// How long a remote build may take before `swag vc` gives up (Vercel
+/// containers build the backend, so minutes are normal; a hung `vercel`
+/// process used to block forever).
+pub const DEFAULT_DEPLOY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// How often the deploy watcher checks whether the child exited.
+const DEPLOY_POLL: Duration = Duration::from_millis(200);
 
 /// Which Vercel deployment shape a project uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +76,8 @@ pub struct DeployOptions {
     pub force: bool,
     /// Extra args forwarded verbatim to `vercel deploy`.
     pub extra: Vec<String>,
+    /// Give up after this long (`None` = [`DEFAULT_DEPLOY_TIMEOUT`]).
+    pub timeout: Option<Duration>,
 }
 
 /// Thin wrapper around the `vercel` binary on PATH.
@@ -162,18 +173,17 @@ impl Vercel {
     /// returned so the CLI can print it bare for scripting (`swag vc > url.txt`).
     pub fn deploy(&self, dir: &Path, opts: &DeployOptions) -> Result<String> {
         let args = deploy_args(opts)?;
-        let output = Command::new(&self.program)
-            .args(&args)
-            .current_dir(dir)
-            .output()
-            .map_err(|e| {
-                Error::CommandFailed(format!(
-                    "failed to spawn `{} {}` in '{}': {e}",
-                    self.program,
-                    display_args(&args),
-                    dir.display()
-                ))
-            })?;
+        let timeout = opts.timeout.unwrap_or(DEFAULT_DEPLOY_TIMEOUT);
+        let mut command = Command::new(&self.program);
+        command.args(&args).current_dir(dir);
+        let output = capture_with_timeout(&mut command, timeout).map_err(|e| {
+            Error::CommandFailed(format!(
+                "`{} {}` in '{}': {e}",
+                self.program,
+                display_args(&args),
+                dir.display()
+            ))
+        })?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         if !stderr.is_empty() {
             eprint!("{stderr}");
@@ -374,16 +384,87 @@ pub(crate) fn display_args(args: &[String]) -> String {
     out.join(" ")
 }
 
-/// Vercel prints the deployment URL to stdout; take the last non-empty line.
-pub(crate) fn deployment_url(stdout: &str) -> Result<String> {
-    stdout
-        .lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            Error::CommandFailed("`vercel deploy` printed no deployment URL to stdout".to_string())
+/// Run `command`, capturing stdout/stderr, and kill it after `timeout`.
+///
+/// `Command::output()` blocks until the child exits, which used to hang
+/// `swag vc` forever on a wedged deploy. stdout/stderr are drained on their
+/// own threads so a chatty build cannot fill a pipe buffer and deadlock.
+fn capture_with_timeout(command: &mut Command, timeout: Duration) -> Result<Output> {
+    use std::io::Read;
+
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::CommandFailed(format!("failed to spawn: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Error::Internal("deploy stdout pipe missing".to_string()))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| Error::Internal("deploy stderr pipe missing".to_string()))?;
+    let drain = |mut pipe: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = pipe.read_to_end(&mut buffer);
+            buffer
         })
+    };
+    let stdout = drain(Box::new(stdout));
+    let stderr = drain(Box::new(stderr));
+
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::CommandFailed(format!(
+                    "timed out after {}s (raise --timeout or check `vercel`/the Vercel dashboard)",
+                    timeout.as_secs()
+                )));
+            }
+            Ok(None) => std::thread::sleep(DEPLOY_POLL),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::CommandFailed(format!(
+                    "could not wait for the deploy to finish: {e}"
+                )));
+            }
+        }
+    };
+    Ok(Output {
+        status,
+        stdout: stdout.join().unwrap_or_default(),
+        stderr: stderr.join().unwrap_or_default(),
+    })
+}
+
+/// Vercel prints the deployment URL to stdout.
+///
+/// Prefer the last line that looks like an `http(s)` URL (build logs and
+/// "Inspect:" lines may follow the URL) and fall back to the last non-empty
+/// line so older CLI output keeps working.
+pub(crate) fn deployment_url(stdout: &str) -> Result<String> {
+    let lines = || {
+        stdout
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+    };
+    let url = lines()
+        .rfind(|line| line.starts_with("https://") || line.starts_with("http://"))
+        .or_else(|| lines().rfind(|_| true))
+        .map(str::to_string);
+    url.ok_or_else(|| {
+        Error::CommandFailed("`vercel deploy` printed no deployment URL to stdout".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -512,6 +593,7 @@ mod tests {
             no_wait: true,
             force: false,
             extra: vec!["--regions".to_string(), "sfo1".to_string()],
+            timeout: None,
         };
         assert_eq!(
             deploy_args(&opts).unwrap(),
@@ -574,6 +656,62 @@ mod tests {
             "https://demo-abc.vercel.app"
         );
         assert!(deployment_url("  \n").is_err());
+    }
+
+    #[test]
+    fn deployment_url_ignores_trailing_log_lines() {
+        // A line printed after the URL must not become the "deployment URL".
+        assert_eq!(
+            deployment_url("https://demo-xyz.vercel.app\nInspect: https://vercel.com/x\n").unwrap(),
+            "https://demo-xyz.vercel.app",
+            "a decorated `Inspect:` line is not a bare deployment URL"
+        );
+        assert_eq!(
+            deployment_url(
+                "https://demo-xyz.vercel.app\n> Build Completed in /vercel/output [12s]\n"
+            )
+            .unwrap(),
+            "https://demo-xyz.vercel.app"
+        );
+    }
+
+    #[test]
+    fn capture_succeeds_and_reports_output() {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo https://demo.vercel.app"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "echo https://demo.vercel.app"]);
+            c
+        };
+        let output = capture_with_timeout(&mut command, DEFAULT_DEPLOY_TIMEOUT).unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "https://demo.vercel.app"
+        );
+    }
+
+    #[test]
+    fn capture_kills_a_hung_process() {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "ping -n 30 127.0.0.1 > NUL"]);
+            c
+        } else {
+            let mut c = Command::new("sh");
+            c.args(["-c", "sleep 30"]);
+            c
+        };
+        let started = Instant::now();
+        let err = capture_with_timeout(&mut command, Duration::from_millis(300)).unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "must kill early"
+        );
     }
 
     #[test]

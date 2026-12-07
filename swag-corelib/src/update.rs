@@ -13,10 +13,8 @@
 //! on a dirty git tree unless `--force`; removed upstream files are only
 //! deleted with `--prune` (otherwise reported for manual handling).
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::hash::Hasher;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -83,12 +81,26 @@ pub struct UpdateReport {
     pub applied: bool,
 }
 
-/// Resolve a CLI target: registry name wins, otherwise a filesystem path.
+/// Resolve a CLI target: an explicit path wins over a registry name,
+/// otherwise the name is looked up in the registry, otherwise the target is
+/// treated as a filesystem path.
+///
+/// Without the explicit-path rule `swag update demo` could target a registered
+/// project `demo` living somewhere else entirely instead of `./demo`.
 pub fn resolve_target(target: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(target);
+    let explicit = path.is_absolute()
+        || target.contains('/')
+        || target.contains('\\')
+        || target == "."
+        || target == ".."
+        || target.starts_with('.');
+    if explicit && path.exists() {
+        return Ok(path);
+    }
     if let Ok(entry) = crate::projects::get(target) {
         return Ok(entry.path);
     }
-    let path = PathBuf::from(target);
     if path.exists() {
         return Ok(path);
     }
@@ -214,6 +226,11 @@ pub fn update(options: &UpdateOptions) -> Result<UpdateReport> {
             provenance.owner.as_deref(),
         );
         // Pin the freshly fetched revision, falling back to the recorded one.
+        if upstream_commit.is_none() {
+            eprintln!(
+                "swag: warning: could not record the template revision (`git rev-parse HEAD` failed in the fetched template); keeping the previously recorded commit"
+            );
+        }
         updated.commit = upstream_commit.or_else(|| provenance.commit.clone());
         updated.template_files = Some(fresh_files);
         updated.preserved_files = if preserved_files.is_empty() {
@@ -276,32 +293,16 @@ fn load_or_infer(dir: &Path) -> Result<Provenance> {
             }
         }
     }
-    if version.is_none() && template_type.is_none() {
-        return Err(Error::NotAProject(format!(
-            "no {} in '{}' and no registry entry matches",
-            crate::provenance::PROVENANCE_FILE,
-            dir.display()
-        )));
-    }
-    Ok(Provenance::new(
-        &name,
-        infer_template_id(template_type),
-        None,
-        version,
-        template_type,
-        None,
-    ))
-}
-
-/// Best-effort template guess for legacy projects without provenance:
-/// map the type file back to its canonical builtin.
-fn infer_template_id(template_type: Option<crate::template::TemplateType>) -> &'static str {
-    use crate::template::TemplateType as T;
-    match template_type {
-        Some(T::Desktop) => "svelte-tauri-template",
-        Some(T::Backend) => "svelte-fullstack-template",
-        _ => "svelte-clean-template",
-    }
+    // Guessing the template from `.template_type` used to sync desktop and
+    // fullstack legacy projects from the canonical builtin. That is wrong for
+    // a legacy *custom* template (it would overwrite content from a different
+    // upstream), so refuse instead of guessing.
+    Err(Error::NotAProject(format!(
+        "no {} in '{}' and no registry entry matches: register the project (`swag projects add {}`) so `swag update` knows which template it came from, or re-scaffold it",
+        crate::provenance::PROVENANCE_FILE,
+        dir.display(),
+        name
+    )))
 }
 
 fn fresh_temp_dir() -> Result<PathBuf> {
@@ -324,15 +325,40 @@ fn ensure_clean_tree(dir: &Path, force: bool) -> Result<()> {
     if force {
         return Ok(());
     }
-    let output = Command::new("git")
-        .args(["status", "--porcelain"])
+    // "not a git repository" is a legitimate state (nothing to lose), but a
+    // *missing* git binary or a failing git is not: failing open there would
+    // silently overwrite uncommitted work.
+    let inside = Command::new("git")
+        .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(dir)
-        .output();
-    let Ok(output) = output else { return Ok(()) };
-    if !output.status.success() {
+        .output()
+        .map_err(|e| {
+            Error::CommandFailed(format!(
+                "could not run git to check '{}' for uncommitted changes: {e} (install git, or pass --force)",
+                dir.display()
+            ))
+        })?;
+    if !inside.status.success() {
         return Ok(());
     }
-    if String::from_utf8_lossy(&output.stdout).trim().is_empty() {
+    let status = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .output()
+        .map_err(|e| {
+            Error::CommandFailed(format!(
+                "could not check '{}' for uncommitted changes: {e} (pass --force to overwrite)",
+                dir.display()
+            ))
+        })?;
+    if !status.status.success() {
+        return Err(Error::CommandFailed(format!(
+            "`git status` failed in '{}' with {}; refusing to overwrite (pass --force to override)",
+            dir.display(),
+            status.status
+        )));
+    }
+    if String::from_utf8_lossy(&status.stdout).trim().is_empty() {
         Ok(())
     } else {
         Err(Error::DirtyTree(format!(
@@ -428,12 +454,32 @@ fn snapshot_tree(root: &Path) -> Result<BTreeMap<String, FileFingerprint>> {
             // made `update` report stale projects as up to date and silently
             // ignored large new template files.
             let fingerprint = fingerprint_file(&path)?;
-            if let Some(rel_str) = rel.to_str() {
-                out.insert(rel_str.to_string(), fingerprint);
+            if let Some(rel) = crate::project::rel_slash(rel) {
+                out.insert(rel, fingerprint);
             }
         }
     }
     Ok(out)
+}
+
+/// FNV-1a offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// 64-bit FNV-1a over `bytes`, continuing from `hash`.
+///
+/// `DefaultHasher` is explicitly unspecified (it may change between Rust
+/// releases and differ per platform), so a fingerprint recorded by one swag
+/// build could disagree with the next. FNV-1a is fixed by this constant, and
+/// the length component in [`FileFingerprint`] guards against collisions.
+fn fnv1a(bytes: &[u8], hash: u64) -> u64 {
+    let mut hash = hash;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
 }
 
 /// Length + content hash for one file (streamed, so large files are fine).
@@ -443,7 +489,7 @@ fn fingerprint_file(path: &Path) -> Result<FileFingerprint> {
         source: e,
     })?;
     let mut reader = BufReader::new(file);
-    let mut hasher = DefaultHasher::new();
+    let mut hash = FNV_OFFSET;
     let mut buffer = [0u8; 64 * 1024];
     let mut len = 0u64;
     loop {
@@ -454,10 +500,10 @@ fn fingerprint_file(path: &Path) -> Result<FileFingerprint> {
         if read == 0 {
             break;
         }
-        hasher.write(&buffer[..read]);
+        hash = fnv1a(&buffer[..read], hash);
         len += read as u64;
     }
-    Ok((len, hasher.finish()))
+    Ok((len, hash))
 }
 
 fn diff_trees(
@@ -820,8 +866,69 @@ mod tests {
     }
 
     #[test]
-    fn dirty_tree_guard() {
-        assert!(ensure_clean_tree(&stamp("no-repo-xyz"), false).is_ok());
+    fn dirty_tree_guard_allows_a_directory_without_a_repo() {
+        let dir = stamp("no-repo-xyz");
+        fs::create_dir_all(&dir).unwrap();
+        assert!(ensure_clean_tree(&dir, false).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dirty_tree_guard_reports_a_missing_directory() {
+        // A directory that does not exist cannot be inspected: failing open
+        // here would silently overwrite uncommitted work.
+        let err = ensure_clean_tree(&stamp("absent-xyz"), false).unwrap_err();
+        assert!(matches!(err, Error::CommandFailed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn fingerprint_is_stable_across_runs() {
+        // FNV-1a is fixed by the constants in this module: the exact value is
+        // pinned so a Rust upgrade can never silently change the diff result.
+        assert_eq!(fnv1a(b"", FNV_OFFSET), FNV_OFFSET);
+        assert_eq!(fnv1a(b"a", FNV_OFFSET), 0xaf63_dc4c_8601_ec8c);
+        let dir = stamp("fingerprint");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        assert_eq!(
+            fingerprint_file(&dir.join("a.txt")).unwrap(),
+            (1, fnv1a(b"a", FNV_OFFSET))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_paths_win_over_registry_names() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let old = std::env::var("SWAG_HOME").ok();
+        let home = stamp("home-resolve");
+        unsafe { std::env::set_var("SWAG_HOME", &home) };
+
+        let registered = stamp("registered");
+        fs::create_dir_all(&registered).unwrap();
+        crate::projects::upsert("tpl-resolve", &registered, "clean", None).unwrap();
+
+        // A bare name resolves through the registry.
+        assert_eq!(
+            resolve_target("tpl-resolve").unwrap(),
+            registered.canonicalize().unwrap()
+        );
+
+        // An explicit path (any separator or a leading '.') is used verbatim.
+        let local = stamp("local");
+        fs::create_dir_all(&local).unwrap();
+        let explicit = format!("{}/", local.display());
+        assert_eq!(resolve_target(&explicit).unwrap(), local);
+
+        unsafe {
+            match old {
+                Some(v) => std::env::set_var("SWAG_HOME", v),
+                None => std::env::remove_var("SWAG_HOME"),
+            }
+        }
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&registered);
+        let _ = fs::remove_dir_all(&local);
     }
 
     #[test]

@@ -384,13 +384,28 @@ pub(crate) fn template_manifest(root: &Path) -> Result<Vec<String>> {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| Error::Internal(format!("could not build template manifest: {e}")))?;
-            if let Some(rel) = rel.to_str() {
-                out.push(rel.to_string());
+            if let Some(rel) = rel_slash(rel) {
+                out.push(rel);
             }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// Render a tree-relative path with `/` separators.
+///
+/// Manifests and provenance are shared across machines, so Windows' `\` must
+/// not leak into them: `dir.join(rel)` accepts `/` on every platform.
+pub(crate) fn rel_slash(rel: &Path) -> Option<String> {
+    let parts: Vec<String> = rel
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
 }
 
 /// Best-effort `git rev-parse HEAD` in `dir`, used to record the exact
@@ -717,7 +732,7 @@ fn prepare_destination(dest: &Path, force: bool, init: bool) -> Result<()> {
             }
             clear_contents(dest)?;
         } else {
-            fs::remove_dir_all(dest).map_err(|e| Error::Io {
+            remove_tree(dest).map_err(|e| Error::Io {
                 context: format!("could not remove destination '{}'", dest.display()),
                 source: e,
             })?;
@@ -757,6 +772,36 @@ fn destination_is_unsafe(dest: &Path, cwd: &Path, init: bool) -> bool {
 /// Remove every entry inside `dir` while keeping `dir` itself (used by
 /// `init --force`). The template fetch then merges into the empty directory
 /// exactly like a fresh scaffold.
+/// Remove a directory tree, clearing read-only bits on Windows first.
+///
+/// Windows refuses to delete read-only files and git object files are
+/// read-only by design, so `detach_history` and `--force` would otherwise
+/// fail there with "access denied".
+fn remove_tree(dir: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    clear_readonly(dir);
+    std::fs::remove_dir_all(dir)
+}
+
+#[cfg(windows)]
+fn clear_readonly(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_dir()
+        && let Ok(entries) = std::fs::read_dir(path)
+    {
+        for entry in entries.flatten() {
+            clear_readonly(&entry.path());
+        }
+    }
+    let mut permissions = meta.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        let _ = std::fs::set_permissions(path, permissions);
+    }
+}
+
 fn clear_contents(dir: &Path) -> Result<()> {
     let entries = fs::read_dir(dir).map_err(|e| Error::Io {
         context: format!("could not read destination '{}'", dir.display()),
@@ -773,7 +818,7 @@ fn clear_contents(dir: &Path) -> Result<()> {
             source: e,
         })?;
         let res = if file_type.is_dir() && !file_type.is_symlink() {
-            fs::remove_dir_all(&path)
+            remove_tree(&path)
         } else {
             fs::remove_file(&path)
         };
@@ -970,19 +1015,6 @@ const TEMPLATE_OWNER_COMPACT: &str = "gidellav";
 
 /// Rewrite every template-name occurrence under `root`.
 ///
-/// Covers the inventoried spots (`package.json` + `bun.lock` names,
-/// PWA manifest / SEO site names, `Cargo.toml` name / `default-run` /
-/// repository, `tauri.conf.json` productName / identifier, Svelte eyebrows,
-/// README links) plus anything future templates add, by walking text files.
-/// When `owner` is `Some`, `gi-dellav` → owner everywhere and
-/// `gidellav` → owner-without-hyphens (keeps the Tauri identifier legal).
-/// Rewrite every template-name occurrence under `root` (builtin path kept
-/// for tests; prefers [`personalize_ids`] for custom templates).
-#[allow(dead_code)]
-fn personalize(root: &Path, template: Template, name: &str, owner: Option<&str>) -> Result<()> {
-    personalize_ids(root, &[template.id().to_string()], name, owner)
-}
-
 /// Rewrite every template-name occurrence under `root`.
 ///
 /// `template_ids` holds every id to rewrite (custom name first, then its base
@@ -1018,16 +1050,6 @@ pub(crate) fn personalize_ids(
         }
     }
     Ok(())
-}
-
-/// Ordered (pattern → replacement) table. Order matters: snake-case first so
-/// `svelte_clean_template` is rewritten before the kebab-case pass would
-/// partially match, then Title Case, then the plain id; compact owner
-/// (`gidellav`, no hyphens possible) before the plain owner so
-/// `gi-dellav` never partially rewrites it.
-#[allow(dead_code)]
-fn replacement_table(template: Template, name: &str, owner: Option<&str>) -> Vec<(String, String)> {
-    replacement_table_ids(&[template.id().to_string()], name, owner)
 }
 
 fn replacement_table_ids(
@@ -1201,7 +1223,7 @@ fn is_text_file(path: &Path, file_name: &str) -> bool {
 fn detach_history(dest: &Path) -> Result<()> {
     let git_dir = dest.join(".git");
     if git_dir.exists() {
-        fs::remove_dir_all(&git_dir).map_err(|e| Error::Io {
+        remove_tree(&git_dir).map_err(|e| Error::Io {
             context: format!("could not remove template history '{}'", git_dir.display()),
             source: e,
         })?;
@@ -1315,9 +1337,13 @@ mod tests {
 
     #[test]
     fn default_owner_adds_no_replacements() {
-        let table = replacement_table(Template::SvelteClean, "demo", None);
+        let table = replacement_table_ids(&[Template::SvelteClean.id().to_string()], "demo", None);
         assert_eq!(table.len(), 3);
-        let table = replacement_table(Template::SvelteClean, "demo", Some("gi-dellav"));
+        let table = replacement_table_ids(
+            &[Template::SvelteClean.id().to_string()],
+            "demo",
+            Some("gi-dellav"),
+        );
         assert_eq!(table.len(), 3, "default owner must be a no-op");
     }
 
@@ -1336,7 +1362,11 @@ identifier: com.gidellav.svelte_clean_template
 default-run = "svelte-clean-template"
 repository = "https://github.com/gi-dellav/svelte-clean-template"
 "#;
-        let table = replacement_table(Template::SvelteClean, "my-blog", Some("octo-cat"));
+        let table = replacement_table_ids(
+            &[Template::SvelteClean.id().to_string()],
+            "my-blog",
+            Some("octo-cat"),
+        );
         let out = apply_replacements(content, &table);
         assert!(out.contains("\"my-blog\""), "{out}");
         assert!(out.contains("My Blog"), "{out}");
@@ -1371,7 +1401,13 @@ repository = "https://github.com/gi-dellav/svelte-clean-template"
         )
         .unwrap();
 
-        personalize(&root, Template::SvelteClean, "demo", None).unwrap();
+        personalize_ids(
+            &root,
+            &[Template::SvelteClean.id().to_string()],
+            "demo",
+            None,
+        )
+        .unwrap();
 
         assert!(
             fs::read_to_string(root.join("package.json"))
@@ -1410,7 +1446,13 @@ repository = "https://github.com/gi-dellav/svelte-clean-template"
         // Invalid UTF-8 must be left untouched, not error.
         fs::write(root.join("blob.json"), [0x66, 0xff, 0x66]).unwrap();
 
-        personalize(&root, Template::SvelteClean, "demo", None).unwrap();
+        personalize_ids(
+            &root,
+            &[Template::SvelteClean.id().to_string()],
+            "demo",
+            None,
+        )
+        .unwrap();
 
         assert!(
             fs::read_to_string(&outside)
@@ -1824,5 +1866,50 @@ repository = "https://github.com/gi-dellav/svelte-clean-template"
             "nested dir must not inherit the parent repo's HEAD"
         );
         let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn rel_slash_always_uses_forward_slashes() {
+        assert_eq!(
+            rel_slash(Path::new("src").join("lib.rs").as_path()),
+            Some("src/lib.rs".to_string())
+        );
+        assert_eq!(
+            rel_slash(Path::new("package.json")),
+            Some("package.json".to_string())
+        );
+        assert_eq!(rel_slash(Path::new("")), None);
+        // On Windows the same tree walk yields backslashes; the manifest must
+        // still record `src/lib.rs` so provenance is portable.
+        #[cfg(windows)]
+        assert_eq!(
+            rel_slash(Path::new(r"src\lib.rs")),
+            Some("src/lib.rs".to_string())
+        );
+    }
+
+    #[test]
+    fn template_manifest_is_relative_and_sorted() {
+        let root = std::env::temp_dir().join(format!(
+            "swag-test-manifest-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("b.txt"), "b").unwrap();
+        fs::write(root.join("src/lib.rs"), "fn main() {}").unwrap();
+        fs::write(root.join(crate::provenance::PROVENANCE_FILE), "{}").unwrap();
+        fs::create_dir_all(root.join("node_modules")).unwrap();
+        fs::write(root.join("node_modules/skip.txt"), "skip").unwrap();
+
+        let manifest = template_manifest(&root).unwrap();
+        assert_eq!(
+            manifest,
+            vec!["b.txt".to_string(), "src/lib.rs".to_string()]
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -103,15 +103,13 @@ pub fn load(dir: &Path) -> Result<Provenance> {
     })
 }
 
-/// Save provenance to `dir/.swag.json` (pretty JSON, no atomic dance needed:
-// scaffold owns the directory at this point).
+/// Save provenance to `dir/.swag.json`.
+///
+/// Written atomically (`<file>.tmp` + `rename`): `swag update` rewrites this
+/// file on every apply, and a crash mid-write must not truncate the only
+/// record of what the project is.
 pub fn save(dir: &Path, provenance: &Provenance) -> Result<()> {
-    let rendered = serde_json::to_string_pretty(provenance)
-        .map_err(|e| Error::CommandFailed(format!("could not render provenance JSON: {e}")))?;
-    fs::write(dir.join(PROVENANCE_FILE), rendered).map_err(|e| Error::Io {
-        context: format!("could not write provenance in '{}'", dir.display()),
-        source: e,
-    })
+    crate::home::write_json_atomic(&dir.join(PROVENANCE_FILE), provenance)
 }
 
 /// Resolve the [`TemplateType`] of a project directory.
@@ -207,6 +205,29 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         assert!(matches!(load(&dir), Err(Error::NotAProject(_))));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "swag-prov-atomic-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let prov = Provenance::new("demo", "svelte-clean-template", None, Some(21), None, None);
+        save(&dir, &prov).unwrap();
+        // Overwriting must not leave `<file>.tmp` behind (a crash between the
+        // write and the rename is the only way that file can survive).
+        save(&dir, &prov).unwrap();
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![PROVENANCE_FILE.to_string()], "{names:?}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

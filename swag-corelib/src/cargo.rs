@@ -17,10 +17,14 @@ pub struct Cargo {
 }
 
 impl Cargo {
+    /// Binary name resolved from PATH: the single source of truth for the
+    /// task planner, which builds `cargo` steps from this constant.
+    pub const PROGRAM: &'static str = "cargo";
+
     /// Resolve `cargo` from PATH and verify it runs.
     pub fn new() -> Result<Self> {
         let cargo = Self {
-            program: "cargo".to_string(),
+            program: Self::PROGRAM.to_string(),
         };
         cargo.ensure_available()?;
         Ok(cargo)
@@ -64,13 +68,19 @@ impl Cargo {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// `cargo fetch` in `dir` (`--locked` when a lockfile is present).
-    pub fn fetch(&self, dir: &Path) -> Result<()> {
+    /// Arguments for `cargo fetch` (`--locked` when a lockfile is present).
+    #[must_use]
+    pub fn fetch_args(dir: &Path) -> Vec<&'static str> {
         let mut args = vec!["fetch"];
         if dir.join("Cargo.lock").is_file() {
             args.push("--locked");
         }
-        self.run(dir, &args)
+        args
+    }
+
+    /// `cargo fetch` in `dir` (see [`Cargo::fetch_args`]).
+    pub fn fetch(&self, dir: &Path) -> Result<()> {
+        self.run(dir, &Self::fetch_args(dir))
     }
 
     fn run(&self, dir: &Path, args: &[&str]) -> Result<()> {

@@ -132,7 +132,7 @@ fn update_check_apply_cycle() {
     std::fs::write(src.join(".template_version"), "22\n").unwrap();
 
     let (out, _, code) = home.run(&["update", dest_str, "--check"]);
-    assert_eq!(code, 1, "check exits 1 when behind: {out}");
+    assert_eq!(code, 2, "check exits 2 when behind: {out}");
 
     let (out, _, code) = home.run(&["update", dest_str, "--dry-run"]);
     assert_eq!(code, 0, "{out}");
@@ -237,6 +237,8 @@ fn doctor_fix_prunes_stale_entries() {
         "gone",
         "--path",
         gone.to_str().expect("utf8"),
+        "--template",
+        "svelte-clean-template",
     ]);
     assert_eq!(code, 0, "{out}");
 
@@ -288,7 +290,7 @@ fn update_restores_missing_version_files() {
     std::fs::remove_file(dest.join(".template_type")).unwrap();
 
     let (out, _, code) = home.run(&["update", dest.to_str().expect("utf8"), "--check"]);
-    assert_eq!(code, 1, "missing version files must count as behind: {out}");
+    assert_eq!(code, 2, "missing version files must count as behind: {out}");
 
     let (out, _, code) = home.run(&["update", dest.to_str().expect("utf8")]);
     assert_eq!(code, 0, "{out}");
@@ -319,7 +321,7 @@ fn update_detects_large_file_changes() {
     std::fs::write(src.join("app.txt"), &v2).unwrap();
 
     let (out, _, code) = home.run(&["update", dest.to_str().expect("utf8"), "--check"]);
-    assert_eq!(code, 1, "large file change must be detected: {out}");
+    assert_eq!(code, 2, "large file change must be detected: {out}");
 
     let (out, _, code) = home.run(&["update", dest.to_str().expect("utf8")]);
     assert_eq!(code, 0, "{out}");
@@ -336,6 +338,8 @@ fn doctor_json_with_fix_stays_valid_json() {
         "gone",
         "--path",
         gone.to_str().expect("utf8"),
+        "--template",
+        "svelte-clean-template",
     ]);
     assert_eq!(code, 0, "{out}");
 
@@ -364,6 +368,8 @@ fn registry_name_wins_over_local_path() {
         "demo",
         "--path",
         registered.to_str().expect("utf8"),
+        "--template",
+        "svelte-clean-template",
     ]);
     assert_eq!(code, 0, "{out}");
 

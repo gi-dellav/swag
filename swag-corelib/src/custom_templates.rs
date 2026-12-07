@@ -233,6 +233,7 @@ fn normalize_source(source: TemplateSource) -> Result<TemplateSource> {
 pub fn add(mut template: CustomTemplate, force: bool) -> Result<()> {
     validate_name(&template.name)?;
     template.source = normalize_source(template.source)?;
+    let _lock = home::lock("templates")?;
     let mut registry = load()?;
     if registry.0.contains_key(&template.name) && !force {
         return Err(Error::TemplateExists(template.name));
@@ -258,6 +259,7 @@ pub fn list() -> Result<Vec<CustomTemplate>> {
 
 /// Remove a template; errors when the name is unknown.
 pub fn remove(name: &str) -> Result<CustomTemplate> {
+    let _lock = home::lock("templates")?;
     let mut registry = load()?;
     let entry = registry
         .0

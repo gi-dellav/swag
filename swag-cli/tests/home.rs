@@ -140,7 +140,15 @@ fn projects_add_list_show_remove() {
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("no projects"), "{out}");
 
-    let (out, _, code) = home.run(&["projects", "add", "demo", "--path", target]);
+    let (out, _, code) = home.run(&[
+        "projects",
+        "add",
+        "demo",
+        "--path",
+        target,
+        "--template",
+        "svelte-clean-template",
+    ]);
     assert_eq!(code, 0, "{out}");
     assert!(out.contains("demo"), "{out}");
 
@@ -179,6 +187,8 @@ fn projects_prune_drops_missing_dirs() {
         "gone",
         "--path",
         gone.to_str().expect("utf8"),
+        "--template",
+        "svelte-clean-template",
     ]);
     assert_eq!(code, 0, "{out}");
 
@@ -206,6 +216,8 @@ fn cd_print_resolves_registry_path() {
         "demo",
         "--path",
         target.to_str().expect("utf8"),
+        "--template",
+        "svelte-clean-template",
     ]);
     let (out, _, code) = home.run(&["cd", "demo", "--print"]);
     assert_eq!(code, 0, "{out}");
@@ -374,7 +386,7 @@ fn new_prompts_name_and_template() {
             "--no-install",
             "--no-git-init",
         ],
-        "demo\nlocal-prompts\n",
+        "local-prompts\ndemo\n",
     );
     assert_eq!(code, 0, "{out} {err}");
     assert!(err.contains("Project name"), "{err}");
@@ -455,7 +467,7 @@ fn init_scaffolds_into_preexisting_dir() {
             "--no-install",
             "--no-git-init",
         ],
-        "\nlocal-init\n",
+        "local-init\n\n",
     );
     assert_eq!(code, 0, "{out} {err}");
     assert!(err.contains("Project name [my-app]"), "{err}");
@@ -736,6 +748,8 @@ fn projects_add_validates_owner_and_template() {
         "demo",
         "--path",
         target,
+        "--template",
+        "clean",
         "--owner",
         "bad owner",
     ]);

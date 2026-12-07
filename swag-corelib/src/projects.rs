@@ -106,6 +106,9 @@ pub fn upsert(
     template: &str,
     owner: Option<&str>,
 ) -> Result<Option<ProjectEntry>> {
+    // Hold the registry lock for the whole read-modify-write cycle so two
+    // concurrent `swag` runs cannot drop each other's entries.
+    let _lock = home::lock("projects")?;
     let mut registry = load()?;
     let now = now_utc();
     let previous = registry.0.get(name).cloned();
@@ -145,6 +148,7 @@ pub fn list() -> Result<Vec<ProjectEntry>> {
 
 /// Remove an entry; errors when the name is unknown.
 pub fn remove(name: &str) -> Result<ProjectEntry> {
+    let _lock = home::lock("projects")?;
     let mut registry = load()?;
     let entry = registry
         .0
@@ -156,6 +160,7 @@ pub fn remove(name: &str) -> Result<ProjectEntry> {
 
 /// Bump `last_used` for an entry; errors when unknown.
 pub fn touch(name: &str) -> Result<ProjectEntry> {
+    let _lock = home::lock("projects")?;
     let mut registry = load()?;
     let entry = registry
         .0
@@ -169,6 +174,7 @@ pub fn touch(name: &str) -> Result<ProjectEntry> {
 
 /// Drop entries whose path no longer exists; returns the pruned entries.
 pub fn prune() -> Result<Vec<ProjectEntry>> {
+    let _lock = home::lock("projects")?;
     let mut registry = load()?;
     let mut pruned = Vec::new();
     registry.0.retain(|_, entry| {

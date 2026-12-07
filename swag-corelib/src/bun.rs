@@ -28,10 +28,14 @@ pub struct Bun {
 }
 
 impl Bun {
+    /// Binary name resolved from PATH: the single source of truth for the
+    /// task planner, which builds `bun` steps from this constant.
+    pub const PROGRAM: &'static str = "bun";
+
     /// Resolve `bun` from PATH and verify it meets the minimum version.
     pub fn new() -> Result<Self> {
         let bun = Self {
-            program: "bun".to_string(),
+            program: Self::PROGRAM.to_string(),
         };
         bun.ensure_available()?;
         Ok(bun)
@@ -84,13 +88,24 @@ impl Bun {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// `bun install --ignore-scripts` in `dir`.
+    /// Arguments for `bun install`.
     ///
-    /// Lifecycle scripts are skipped so that scaffolding a template (which
-    /// may be an untrusted custom git source) never executes arbitrary
-    /// `postinstall` code from the template's `package.json`.
-    pub fn install(&self, dir: &Path) -> Result<()> {
-        self.run(dir, &["install", "--ignore-scripts"])
+    /// Lifecycle scripts are skipped by default so that scaffolding a
+    /// template (which may be an untrusted custom git source) never executes
+    /// arbitrary `postinstall` code from its `package.json`; `allow_scripts`
+    /// is the explicit opt-in.
+    #[must_use]
+    pub fn install_args(allow_scripts: bool) -> &'static [&'static str] {
+        if allow_scripts {
+            &["install"]
+        } else {
+            &["install", "--ignore-scripts"]
+        }
+    }
+
+    /// `bun install` in `dir` (see [`Bun::install_args`]).
+    pub fn install(&self, dir: &Path, allow_scripts: bool) -> Result<()> {
+        self.run(dir, Self::install_args(allow_scripts))
     }
 
     /// `bun run dev` in `dir` (long-running, inherits stdio).

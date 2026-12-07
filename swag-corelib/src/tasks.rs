@@ -125,13 +125,13 @@ pub fn plan(
 ) -> Result<TaskPlan> {
     validate_selection(layout, web, rust)?;
     let mut task = match action {
-        Action::Install => install_plan(layout, web, rust)?,
+        Action::Install => install(layout, web, rust, false)?,
         Action::Dev => dev_plan(layout, web, rust)?,
         Action::Build => build_plan(layout, web, rust)?,
         Action::Check => check_plan(layout, web, rust)?,
         Action::Test => test_plan(layout, web, rust)?,
         Action::Run => run_plan(layout, web, rust)?,
-        Action::Preview => preview_plan(layout, web, rust)?,
+        Action::Preview => preview_plan(layout, rust)?,
     };
     if !extra.is_empty() {
         if task.steps.len() != 1 {
@@ -171,27 +171,45 @@ fn validate_selection(layout: &ProjectLayout, web: bool, rust: bool) -> Result<(
     Ok(())
 }
 
-fn install_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
+/// Plan `swag install`.
+///
+/// Takes `allow_scripts` because `bun install` skips lifecycle scripts by
+/// default (see [`Bun::install_args`]); every other action uses [`plan`].
+pub fn install(
+    layout: &ProjectLayout,
+    web: bool,
+    rust: bool,
+    allow_scripts: bool,
+) -> Result<TaskPlan> {
+    validate_selection(layout, web, rust)?;
     let (web, rust) = requested(layout, web, rust);
     let mut steps = Vec::new();
     if web {
         let dir = layout.require_web()?;
+        let args = Bun::install_args(allow_scripts);
         steps.push(Step::new(
-            format!("web: bun install ({})", dir.display()),
-            "bun",
-            &["install", "--ignore-scripts"],
+            format!(
+                "web: {} {} ({})",
+                Bun::PROGRAM,
+                args.join(" "),
+                dir.display()
+            ),
+            Bun::PROGRAM,
+            args,
             dir,
         ));
     }
     if rust {
         let dir = layout.require_rust()?;
-        let mut args = vec!["fetch"];
-        if dir.join("Cargo.lock").is_file() {
-            args.push("--locked");
-        }
+        let args = Cargo::fetch_args(dir);
         steps.push(Step::new(
-            format!("rust: cargo fetch ({})", dir.display()),
-            "cargo",
+            format!(
+                "rust: {} {} ({})",
+                Cargo::PROGRAM,
+                args.join(" "),
+                dir.display()
+            ),
+            Cargo::PROGRAM,
             &args,
             dir,
         ));
@@ -210,7 +228,7 @@ fn dev_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         if web && !rust {
             return Ok(single(Step::new(
                 format!("web: bun run dev ({})", root.display()),
-                "bun",
+                Bun::PROGRAM,
                 &["run", "dev"],
                 root,
             )));
@@ -218,7 +236,7 @@ fn dev_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         let script = desktop_script(root, "desktop:dev", "tauri dev");
         return Ok(single(Step::new(
             format!("desktop: bun run {script} ({})", root.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", &script],
             root,
         )));
@@ -229,7 +247,7 @@ fn dev_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         let dir = layout.require_web()?;
         steps.push(Step::new(
             format!("web: bun run dev ({})", dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "dev"],
             dir,
         ));
@@ -238,7 +256,7 @@ fn dev_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         let dir = layout.require_rust()?;
         steps.push(Step::new(
             format!("rust: cargo run ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["run"],
             dir,
         ));
@@ -252,7 +270,7 @@ fn build_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan>
         let script = desktop_script(root, "desktop:build", "tauri build");
         return Ok(single(Step::new(
             format!("desktop: bun run {script} ({})", root.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", &script],
             root,
         )));
@@ -263,7 +281,7 @@ fn build_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan>
         let dir = layout.require_web()?;
         steps.push(Step::new(
             format!("web: bun run build ({})", dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "build"],
             dir,
         ));
@@ -272,7 +290,7 @@ fn build_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan>
         let dir = layout.require_rust()?;
         steps.push(Step::new(
             format!("rust: cargo build --release ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["build", "--release"],
             dir,
         ));
@@ -287,7 +305,7 @@ fn check_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan>
         let dir = layout.require_web()?;
         steps.push(Step::new(
             format!("web: bun run check ({})", dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "check"],
             dir,
         ));
@@ -296,13 +314,13 @@ fn check_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan>
         let dir = layout.require_rust()?;
         steps.push(Step::new(
             format!("rust: cargo fmt -- --check ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["fmt", "--", "--check"],
             dir,
         ));
         steps.push(Step::new(
             format!("rust: cargo clippy ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["clippy", "--all-targets", "--", "-D", "warnings"],
             dir,
         ));
@@ -317,7 +335,7 @@ fn test_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> 
         let dir = layout.require_web()?;
         steps.push(Step::new(
             format!("web: bun run test ({})", dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "test"],
             dir,
         ));
@@ -326,7 +344,7 @@ fn test_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> 
         let dir = layout.require_rust()?;
         steps.push(Step::new(
             format!("rust: cargo test ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["test"],
             dir,
         ));
@@ -341,7 +359,7 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
             require_build(layout.root.join("dist"))?;
             return Ok(single(Step::new(
                 format!("desktop: cargo run --release ({})", dir.display()),
-                "cargo",
+                Cargo::PROGRAM,
                 &["run", "--release"],
                 dir,
             )));
@@ -351,7 +369,7 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         require_build(web_dir.join("dist"))?;
         steps.push(Step::new(
             format!("web: bun run preview ({})", web_dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "preview"],
             web_dir,
         ));
@@ -359,7 +377,7 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
             let dir = layout.require_rust()?;
             steps.push(Step::new(
                 format!("desktop: cargo run --release ({})", dir.display()),
-                "cargo",
+                Cargo::PROGRAM,
                 &["run", "--release"],
                 dir,
             ));
@@ -373,7 +391,7 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         require_build(dir.join("dist"))?;
         steps.push(Step::new(
             format!("web: bun run preview ({})", dir.display()),
-            "bun",
+            Bun::PROGRAM,
             &["run", "preview"],
             dir,
         ));
@@ -382,7 +400,7 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
         let dir = layout.require_rust()?;
         steps.push(Step::new(
             format!("rust: cargo run --release ({})", dir.display()),
-            "cargo",
+            Cargo::PROGRAM,
             &["run", "--release"],
             dir,
         ));
@@ -390,20 +408,28 @@ fn run_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
     parallel(steps)
 }
 
-fn preview_plan(layout: &ProjectLayout, web: bool, rust: bool) -> Result<TaskPlan> {
+fn preview_plan(layout: &ProjectLayout, rust: bool) -> Result<TaskPlan> {
     if rust {
         return Err(Error::CommandFailed(
             "`swag preview` only supports the web component (use `swag run --rust` for the production backend)".to_string(),
         ));
     }
-    let _ = web;
     let dir = layout.require_web()?;
-    Ok(single(Step::new(
-        format!("web: bun run preview ({})", dir.display()),
-        "bun",
-        &["run", "preview"],
+    Ok(single(bun_script("web", "preview", dir)))
+}
+
+/// A `bun run <script>` step for one component.
+fn bun_script(component: &str, script: &str, dir: &Path) -> Step {
+    Step::new(
+        format!(
+            "{component}: {} run {script} ({})",
+            Bun::PROGRAM,
+            dir.display()
+        ),
+        Bun::PROGRAM,
+        &["run", script],
         dir,
-    )))
+    )
 }
 
 /// Resolve the CLI flags to the components a non-desktop plan should drive.
@@ -475,10 +501,10 @@ fn desktop_script(root: &Path, preferred: &str, fallback: &str) -> String {
 }
 
 fn verify_tools(steps: &[Step]) -> Result<()> {
-    if steps.iter().any(|step| step.program == "bun") {
+    if steps.iter().any(|step| step.program == Bun::PROGRAM) {
         Bun::new()?;
     }
-    if steps.iter().any(|step| step.program == "cargo") {
+    if steps.iter().any(|step| step.program == Cargo::PROGRAM) {
         Cargo::new()?;
     }
     Ok(())
@@ -773,6 +799,64 @@ mod tests {
         assert!(plan(&desktop_layout, Action::Dev, false, true, &[]).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&desktop_dir).unwrap();
+    }
+
+    #[test]
+    fn install_skips_lifecycle_scripts_unless_opted_in() {
+        let dir = frontend("install-scripts");
+        let layout = layout(&dir);
+        let safe = install(&layout, false, false, false).unwrap();
+        assert_eq!(
+            strip_dirs(&safe.steps),
+            [(
+                Bun::PROGRAM.to_string(),
+                vec!["install".to_string(), "--ignore-scripts".to_string()]
+            )]
+        );
+        let opt_in = install(&layout, false, false, true).unwrap();
+        assert_eq!(
+            strip_dirs(&opt_in.steps),
+            [(Bun::PROGRAM.to_string(), vec!["install".to_string()])],
+            "allow-scripts must drop --ignore-scripts"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn install_rejects_a_missing_component() {
+        let dir = frontend("install-missing");
+        let layout = layout(&dir);
+        let err = install(&layout, false, true, false).unwrap_err();
+        assert!(err.to_string().contains("no Rust component"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn preview_rejects_the_rust_component() {
+        let dir = frontend("preview-rust");
+        let layout = layout(&dir);
+        assert!(plan(&layout, Action::Preview, false, true, &[]).is_err());
+        let preview = plan(&layout, Action::Preview, false, false, &[]).unwrap();
+        assert_eq!(preview.steps.len(), 1);
+        assert_eq!(preview.steps[0].args, vec!["run", "preview"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn step_programs_come_from_the_toolchain_constants() {
+        let dir = fullstack("constants");
+        let layout = layout(&dir);
+        for action in [Action::Install, Action::Build, Action::Test] {
+            let task = plan(&layout, action, false, false, &[]).unwrap();
+            for step in &task.steps {
+                assert!(
+                    step.program == Bun::PROGRAM || step.program == Cargo::PROGRAM,
+                    "{:?}",
+                    step.program
+                );
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
