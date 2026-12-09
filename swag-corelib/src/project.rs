@@ -797,6 +797,9 @@ fn clear_readonly(path: &Path) {
     }
     let mut permissions = meta.permissions();
     if permissions.readonly() {
+        // Windows-only: clearing the read-only attribute is exactly what we
+        // want here; the Unix world-writable caveat does not apply.
+        #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         let _ = std::fs::set_permissions(path, permissions);
     }
