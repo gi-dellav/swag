@@ -1,7 +1,7 @@
 # swag
 *(static webapp generator) ~ website development for the agentic era*
 
-*SWAG* is a toolkit for creating web applications by using high-quality templates with design systems and agent-ready knowledge bases.
+*SWAG* is a project scaffolding toolkit for web and desktop applications that leverages high-quality templates with design systems and agent-ready knowledge bases.
 
 An example of the design system used by *SWAG*'s default Templates can be found [here](https://gi-dellav.github.io/svelte-clean-template/)
 
